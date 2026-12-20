@@ -561,7 +561,7 @@ final class Gpu {
         if (includePanvk(hasDriver(c, Driver.PANVK), hasMaliKbase(), pref))
             available.add(Driver.PANVK);
         boolean preferTurnip = available.contains(Driver.TURNIP)
-                && preferTurnip(home, currentStamp, policy.device);
+                && preferTurnip(home, saved, currentStamp, policy.device, prefersTurnipSoc());
         return orderDrivers(available, pref, preferTurnip, saved, currentStamp);
     }
 
@@ -611,7 +611,11 @@ final class Gpu {
 
     static boolean preferTurnip(File home, String stamp, Device device, boolean preferSoc) {
         List<String> record = home != null ? Kernel.lines(new File(home, DRIVER))
-                : java.util.Collections.emptyList();
+                : Collections.emptyList();
+        return preferTurnip(home, record, stamp, device, preferSoc);
+    }
+
+    static boolean preferTurnip(File home, List<String> record, String stamp, Device device, boolean preferSoc) {
         boolean stamped = record.size() >= 2 && stamp.equals(record.get(1));
         if (preferSoc && !stamped) return true;
         if (stamped && "turnip".equals(record.get(0))) return true;

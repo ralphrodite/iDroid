@@ -121,9 +121,9 @@ considered only on Mali's kbase
 on the package's library directory. `files/gpu-driver` keeps which driver the last host took
 a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
 a reduced mode after a capability refusal), tried first at the next boot while the package,
-the system and the selected driver mode are the same (changing any of them tries the device's
-own driver at the normal floor first again). The `driver` part builds Turnip from the pinned
-Mesa and PanVK from the
+the system and the selected driver mode are the same (changing any of them ignores the
+remembered winner and restores the selected mode's normal attempt order at the normal floor).
+The `driver` part builds Turnip from the pinned Mesa and PanVK from the
 pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
 bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
 LLVM, libclc and the SPIR-V LLVM translator of one major version, and SPIRV-Tools 2024.1 or

@@ -336,6 +336,15 @@ public class GpuDriverTest {
         Files.write(driver.toPath(), Arrays.asList("system", systemStamp));
         if (Gpu.preferTurnip(home, autoStamp, Device.MAC, false))
             throw new AssertionError("Mac System-mode record carried into Auto");
+
+        // Passing a snapshotted record into preferTurnip() must not re-read gpu-driver from disk.
+        List<String> snapshottedTurnip = Arrays.asList("turnip", autoStamp);
+        List<String> snapshottedSystem = Arrays.asList("system", autoStamp);
+        Files.write(driver.toPath(), Arrays.asList("panvk", panvkStamp));
+        if (!Gpu.preferTurnip(home, snapshottedTurnip, autoStamp, Device.PHONE, false))
+            throw new AssertionError("snapshotted Turnip record ignored in preferTurnip");
+        if (!Gpu.preferTurnip(home, snapshottedSystem, autoStamp, Device.MAC, false))
+            throw new AssertionError("snapshotted Mac system record ignored in preferTurnip");
         Files.deleteIfExists(log.toPath());
         Files.deleteIfExists(driver.toPath());
     }
