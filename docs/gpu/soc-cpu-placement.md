@@ -116,7 +116,8 @@ cpuset (such as a `0-6` foreground cpuset on an 8-core SoC), `GpuPerf` caches th
 and a minimal set of unpinned witness threads from the last full scan so `QueueCreate` bursts and
 new client connections inside the 500 ms cooldown verify stability in O(1) instead of repeatedly
 walking `/proc/self/task`, falling back immediately to a full scan whenever `online` or a
-witness's affinity changes or the cooldown expires.
+witness's affinity changes or the cooldown expires (widening confined to a non-witness thread is
+picked up on the next eligible full scan once the cooldown expires).
 
 ## What a Snapdragon 8s Gen 4 says
 

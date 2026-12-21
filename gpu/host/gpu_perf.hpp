@@ -231,13 +231,14 @@ class GpuPerf {
   using Thread = FrameHint::Thread;
 
   // What the platform gives and a test does not: the CPU's policies, the CPUs this process may
-  // run on (either via `allowed` directly, or via `online_cpus` + `task_tids` + `get_cpus` with
-  // `status_cpus` fallback), this process's threads, the two calls that place one, and a clock.
+  // run on (either via `allowed` directly, or via `online_cpus` + incremental `for_each_task_tid`
+  // + `get_cpus` with `status_cpus` fallback), this process's threads, the two calls that place
+  // one, and a clock.
   struct Seams {
     std::vector<GpuPolicy> (*policies)() = nullptr;
     std::vector<int> (*allowed)() = nullptr;
     std::vector<int> (*online_cpus)() = nullptr;
-    std::vector<int32_t> (*task_tids)() = nullptr;
+    void (*for_each_task_tid)(bool (*visit)(int32_t tid, void* ctx), void* ctx) = nullptr;
     std::vector<int> (*status_cpus)() = nullptr;
     std::vector<Thread> (*threads)() = nullptr;
     int (*set_nice)(int32_t tid, int nice_val) = nullptr;                  // 0 and its errno follow a success
@@ -260,6 +261,7 @@ class GpuPerf {
   // Whether a placement is planned at all.
   bool has_p_cores() const { return plan_.has_p_cores; }
   const std::vector<int>& p_cpus() const { return plan_.cpus; }
+  const std::vector<int>& allowed_cpus() const { return last_allowed_; }
   bool has_pending_scan() const { return pending_scan_.load(std::memory_order_relaxed); }
   // Which of a placement's two calls a thread refused, and with what errno.
   struct Refusal {
@@ -424,47 +426,47 @@ class GpuPerf {
     std::vector<int> online = sys_online_cpus();
     normalize_cpus(online);
 
-    cpu_set_t online_mask;
-    CPU_ZERO(&online_mask);
-    bool all_online_fit = !online.empty();
+    struct Probe {
+      const pid_t pid = getpid();
+      cpu_set_t online_mask{};
+      bool all_online_fit = false;
+      cpu_set_t union_mask{};
+      bool saw_thread = false;
+    } probe;
+    CPU_ZERO(&probe.online_mask);
+    CPU_ZERO(&probe.union_mask);
+    probe.all_online_fit = !online.empty();
     for (int c : online) {
       if (c < 0 || c >= CPU_SETSIZE) {
-        all_online_fit = false;
+        probe.all_online_fit = false;
         continue;
       }
-      CPU_SET(c, &online_mask);
+      CPU_SET(c, &probe.online_mask);
     }
 
-    cpu_set_t union_mask;
-    CPU_ZERO(&union_mask);
-    bool saw_thread = false;
-    if (DIR* d = opendir("/proc/self/task")) {
-      const pid_t pid = getpid();
-      while (dirent* e = readdir(d)) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char* end = nullptr;
-        long tid = strtol(e->d_name, &end, 10);
-        if (!end || *end != '\0' || tid <= 0 || tid > INT32_MAX) continue;
-        if (syscall(SYS_tgkill, pid, static_cast<pid_t>(tid), 0) != 0) continue;
-        cpu_set_t mask;
-        CPU_ZERO(&mask);
-        if (sched_getaffinity(static_cast<pid_t>(tid), sizeof mask, &mask) != 0) continue;
-        saw_thread = true;
-        CPU_OR(&union_mask, &union_mask, &mask);
-        if (all_online_fit) {
-          cpu_set_t covered;
-          CPU_AND(&covered, &union_mask, &online_mask);
-          if (CPU_EQUAL(&covered, &online_mask)) break;
-        }
-      }
-      closedir(d);
-    }
+    sys_for_each_task_tid(
+        [](int32_t tid, void* raw) -> bool {
+          auto* p = static_cast<Probe*>(raw);
+          if (syscall(SYS_tgkill, p->pid, static_cast<pid_t>(tid), 0) != 0) return true;
+          cpu_set_t mask;
+          CPU_ZERO(&mask);
+          if (sched_getaffinity(static_cast<pid_t>(tid), sizeof mask, &mask) != 0) return true;
+          p->saw_thread = true;
+          CPU_OR(&p->union_mask, &p->union_mask, &mask);
+          if (p->all_online_fit) {
+            cpu_set_t covered;
+            CPU_AND(&covered, &p->union_mask, &p->online_mask);
+            if (CPU_EQUAL(&covered, &p->online_mask)) return false;
+          }
+          return true;
+        },
+        &probe);
 
     std::vector<std::vector<int>> thread_masks;
-    if (saw_thread) {
+    if (probe.saw_thread) {
       std::vector<int> merged;
       for (int c = 0; c < CPU_SETSIZE; ++c)
-        if (CPU_ISSET(c, &union_mask)) merged.push_back(c);
+        if (CPU_ISSET(c, &probe.union_mask)) merged.push_back(c);
       thread_masks.push_back(std::move(merged));
     } else {
       std::vector<int> status = read_status_cpus();
@@ -612,74 +614,83 @@ class GpuPerf {
     return elapsed >= std::chrono::steady_clock::duration::zero() && elapsed < kScanInterval;
   }
 
-  // Compute the process-allowed CPU union across live threads and retain a minimal set of
-  // witness TIDs (preferring unpinned threads not in managed_affinity_) so cooldown calls can
-  // verify stability in O(1) without re-enumerating /proc/self/task on restricted cpusets.
+  // Compute the process-allowed CPU union incrementally across live threads, stopping directory
+  // enumeration as soon as all online CPUs are covered. Retain a minimal set of witness TIDs
+  // (preferring unpinned threads not in managed_affinity_) so cooldown calls verify stability in
+  // O(1) without re-enumerating /proc/self/task on restricted cpusets; widening confined to a
+  // non-witness thread is picked up on the next full scan once the cooldown expires.
   std::vector<int> scan_allowed_locked(const std::vector<int>& online) {
-    std::vector<int> union_cpus;
-    std::vector<AllowedWitness> next_witnesses;
-    bool saw_any_cpu = false;
-
-    if (seams_.task_tids && seams_.get_cpus) {
-      std::vector<int32_t> tids = seams_.task_tids();
+    struct ScanState {
+      GpuPerf* self;
+      const std::vector<int>* online;
+      std::vector<int> union_cpus;
+      std::vector<AllowedWitness> next_witnesses;
       std::vector<int> mask;
       std::vector<int> effective;
       std::vector<int> merged;
-      for (int32_t tid : tids) {
-        mask.clear();
-        if (seams_.get_cpus(tid, &mask) != 0) continue;
-        normalize_cpus(mask);
-        if (mask.empty()) continue;
-        saw_any_cpu = true;
+      bool saw_any_cpu = false;
+    } state{this, &online, {}, {}, {}, {}, {}, false};
 
-        effective.clear();
-        if (online.empty()) {
-          effective = mask;
-        } else {
-          std::set_intersection(mask.begin(), mask.end(), online.begin(), online.end(),
-                                std::back_inserter(effective));
-        }
-        if (effective.empty()) continue;
+    if (seams_.for_each_task_tid && seams_.get_cpus) {
+      seams_.for_each_task_tid(
+          [](int32_t tid, void* raw) -> bool {
+            auto* st = static_cast<ScanState*>(raw);
+            st->mask.clear();
+            if (st->self->seams_.get_cpus(tid, &st->mask) != 0) return true;
+            normalize_cpus(st->mask);
+            if (st->mask.empty()) return true;
+            st->saw_any_cpu = true;
 
-        merged.clear();
-        std::set_union(union_cpus.begin(), union_cpus.end(), effective.begin(), effective.end(),
-                       std::back_inserter(merged));
-        const bool adds_new = merged.size() > union_cpus.size();
-        const bool is_managed = managed_affinity_.count(tid) != 0;
+            st->effective.clear();
+            if (st->online->empty()) {
+              st->effective = st->mask;
+            } else {
+              std::set_intersection(st->mask.begin(), st->mask.end(), st->online->begin(),
+                                    st->online->end(), std::back_inserter(st->effective));
+            }
+            if (st->effective.empty()) return true;
 
-        if (adds_new) {
-          union_cpus.swap(merged);
-          if (effective == union_cpus) {
-            next_witnesses.clear();
-            next_witnesses.push_back({tid, mask});
-          } else {
-            next_witnesses.push_back({tid, mask});
-          }
-        } else if (!is_managed && effective == union_cpus &&
-                   (next_witnesses.size() > 1 ||
-                    (!next_witnesses.empty() && managed_affinity_.count(next_witnesses[0].tid) != 0))) {
-          next_witnesses.clear();
-          next_witnesses.push_back({tid, mask});
-        }
+            st->merged.clear();
+            std::set_union(st->union_cpus.begin(), st->union_cpus.end(), st->effective.begin(),
+                           st->effective.end(), std::back_inserter(st->merged));
+            const bool adds_new = st->merged.size() > st->union_cpus.size();
+            const bool is_managed = st->self->managed_affinity_.count(tid) != 0;
 
-        if (!online.empty() && union_cpus == online) break;
-      }
+            if (adds_new) {
+              st->union_cpus.swap(st->merged);
+              if (st->effective == st->union_cpus) {
+                st->next_witnesses.clear();
+                st->next_witnesses.push_back({tid, st->mask});
+              } else {
+                st->next_witnesses.push_back({tid, st->mask});
+              }
+            } else if (!is_managed && st->effective == st->union_cpus &&
+                       (st->next_witnesses.size() > 1 ||
+                        (!st->next_witnesses.empty() &&
+                         st->self->managed_affinity_.count(st->next_witnesses[0].tid) != 0))) {
+              st->next_witnesses.clear();
+              st->next_witnesses.push_back({tid, st->mask});
+            }
+
+            return st->online->empty() || st->union_cpus != *st->online;
+          },
+          &state);
     }
 
-    if (!saw_any_cpu) {
+    if (!state.saw_any_cpu) {
       std::vector<int> status = seams_.status_cpus ? seams_.status_cpus() : std::vector<int>{};
-      union_cpus = gpu_process_allowed(
+      state.union_cpus = gpu_process_allowed(
           status.empty() ? std::vector<std::vector<int>>{}
                          : std::vector<std::vector<int>>{std::move(status)},
           online);
     }
 
     cached_online_ = online;
-    witnesses_ = std::move(next_witnesses);
+    witnesses_ = std::move(state.next_witnesses);
     allowed_cached_ = !witnesses_.empty();
     has_allowed_scan_at_ = seams_.now != nullptr;
     if (has_allowed_scan_at_) allowed_scanned_at_ = seams_.now();
-    return union_cpus;
+    return state.union_cpus;
   }
 
   std::vector<int> read_allowed_locked(bool allow_cache) {
@@ -740,7 +751,7 @@ class GpuPerf {
   void defaults() {
     seams_.policies = &GpuPerf::sysfs_policies;
     seams_.online_cpus = &GpuPerf::sys_online_cpus;
-    seams_.task_tids = &GpuPerf::sys_task_tids;
+    seams_.for_each_task_tid = &GpuPerf::sys_for_each_task_tid;
     seams_.status_cpus = &GpuPerf::read_status_cpus;
     seams_.threads = &GpuPerf::self_threads;
     seams_.set_nice = &GpuPerf::sys_set_nice;
@@ -820,19 +831,17 @@ class GpuPerf {
     return gpu_parse_cpulist(text.c_str());
   }
 
-  static std::vector<int32_t> sys_task_tids() {
-    std::vector<int32_t> tids;
+  static void sys_for_each_task_tid(bool (*visit)(int32_t tid, void* ctx), void* ctx) {
     DIR* d = opendir("/proc/self/task");
-    if (!d) return tids;
+    if (!d) return;
     while (dirent* e = readdir(d)) {
       if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
       char* end = nullptr;
       long tid = strtol(e->d_name, &end, 10);
       if (!end || *end != '\0' || tid <= 0 || tid > INT32_MAX) continue;
-      tids.push_back(static_cast<int32_t>(tid));
+      if (!visit(static_cast<int32_t>(tid), ctx)) break;
     }
     closedir(d);
-    return tids;
   }
 
   static std::vector<int> read_status_cpus() {

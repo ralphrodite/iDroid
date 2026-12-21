@@ -1405,6 +1405,7 @@ void test_restricted_cpuset_burst_caches_allowed() {
     std::unordered_map<int32_t, std::vector<int>> affinities;
     std::chrono::steady_clock::time_point now{};
     int task_scans = 0;
+    int tids_visited = 0;
     int get_cpu_calls = 0;
     int thread_scans = 0;
     std::vector<std::string> log;
@@ -1432,9 +1433,12 @@ void test_restricted_cpuset_burst_caches_allowed() {
   GpuPerf::Seams seams;
   seams.policies = []() { return pf->policies; };
   seams.online_cpus = []() { return pf->online; };
-  seams.task_tids = []() {
+  seams.for_each_task_tid = [](bool (*visit)(int32_t tid, void* ctx), void* ctx) {
     ++pf->task_scans;
-    return pf->tids;
+    for (int32_t tid : pf->tids) {
+      ++pf->tids_visited;
+      if (!visit(tid, ctx)) break;
+    }
   };
   seams.status_cpus = []() { return pf->status_cpus; };
   seams.threads = []() {
@@ -1568,22 +1572,46 @@ void test_restricted_cpuset_burst_caches_allowed() {
   check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
         "cooldown-expiry refresh picks up widened 0-7 cpuset");
 
-  // Fallback to status_cpus when task_tids cannot be read does not cache empty witnesses.
+  // Fallback to status_cpus when for_each_task_tid yields no threads does not cache empty witnesses.
   fake.tids.clear();
   fake.affinities.clear();
   fake.status_cpus = {0, 1, 2, 3, 4, 5, 6};
   fake.now += std::chrono::milliseconds(10);
   perf.apply_placement();
   check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
-        "empty task_tids falls back to status_cpus");
+        "empty task enumeration falls back to status_cpus");
   fake.status_cpus = {0, 1, 2, 3};
   fake.now += std::chrono::milliseconds(10);
   perf.apply_placement();
   check(!perf.has_p_cores(),
         "status_cpus fallback does not cache stale allowed CPUs without live witnesses");
+
+  // Unrestricted cpuset: when the very first enumerated thread already covers all online CPUs,
+  // incremental enumeration stops immediately without visiting the remaining 63 threads.
+  fake.tids.clear();
+  fake.affinities.clear();
+  fake.online = {0, 1, 2, 3, 4, 5, 6, 7};
+  for (int32_t tid = 400; tid < 464; ++tid) {
+    fake.tids.push_back(tid);
+    fake.affinities[tid] = fake.online;
+  }
+  const int visited_before_unrestricted = fake.tids_visited;
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.tids_visited - visited_before_unrestricted == 1,
+        "unrestricted first thread stops incremental task enumeration immediately");
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+        "unrestricted early exit still plans all four MT6899 P cores");
 }
 
 void test_live_default_seams_placement() {
+  cpu_set_t orig_mask;
+  CPU_ZERO(&orig_mask);
+  if (sched_getaffinity(0, sizeof orig_mask, &orig_mask) != 0) return;
+
+  const std::vector<int> initial = GpuPerf::self_allowed();
+  if (initial.size() < 2) return;
+
   std::mutex m;
   std::condition_variable cv;
   bool ready = false, stop = false;
@@ -1598,23 +1626,39 @@ void test_live_default_seams_placement() {
     cv.wait(lk, [&] { return ready; });
   }
 
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(initial[0], &one);
+  const bool pinned = sched_setaffinity(0, sizeof one, &one) == 0;
+
   struct QuietSink {
     static void say(const char*, ...) {}
   };
   GpuPerf perf(&QuietSink::say);
   perf.init();
+  const std::vector<int> after_init = perf.allowed_cpus();
   perf.apply_placement();
   // Calling apply_placement() repeatedly inside the 500 ms cooldown exercises the live witness
   // cache with real /sys/devices/system/cpu/online, /proc/self/task, tgkill and sched_getaffinity.
   for (int i = 0; i < 5; ++i) perf.apply_placement();
-  check(true, "live GpuPerf default seams complete init and cooldown burst cleanly");
+  const std::vector<int> after_burst = perf.allowed_cpus();
 
+  if (pinned) sched_setaffinity(0, sizeof orig_mask, &orig_mask);
   {
     std::lock_guard<std::mutex> lk(m);
     stop = true;
   }
   cv.notify_one();
   sibling.join();
+
+  if (pinned) {
+    check(after_init == initial,
+          "live GpuPerf default seams retain full process CPUs while main thread is pinned to 1 CPU");
+    check(after_burst == initial,
+          "live GpuPerf witness cache keeps full process CPUs across cooldown burst under leader pin");
+  } else {
+    check(!after_burst.empty(), "live GpuPerf default seams complete init and cooldown burst cleanly");
+  }
 }
 
 }  // namespace
