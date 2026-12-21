@@ -5,6 +5,7 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
@@ -1921,6 +1922,30 @@ void test_live_proc_drops_vanished_host_tid() {
   t.join();
   const int32_t self_tid = static_cast<int32_t>(syscall(SYS_gettid));
   check(exited_tid > 0 && exited_tid != self_tid, "captured a distinct exited Linux TID");
+
+  // Linux wakes pthread_join via CLONE_CHILD_CLEARTID before completing task teardown; wait
+  // briefly until tgkill reports ESRCH and procfs entries are gone before running the test.
+  char stat_path[48];
+  char comm_path[48];
+  snprintf(stat_path, sizeof stat_path, "/proc/self/task/%d/stat", exited_tid);
+  snprintf(comm_path, sizeof comm_path, "/proc/self/task/%d/comm", exited_tid);
+  const pid_t pid = getpid();
+  bool exited_gone = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+  while (true) {
+    errno = 0;
+    const bool tgkill_esrch =
+        syscall(SYS_tgkill, pid, static_cast<pid_t>(exited_tid), 0) != 0 && errno == ESRCH;
+    const bool proc_gone = access(stat_path, F_OK) != 0 && access(comm_path, F_OK) != 0;
+    if (tgkill_esrch && proc_gone) {
+      exited_gone = true;
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  check(exited_gone, "joined thread disappears from tgkill (ESRCH) and procfs within timeout");
+  if (!exited_gone) return;
 
   // 1) Direct /proc/self/task/<tid>/stat+comm classification skips ENOENT/ESRCH exited TIDs
   // when thread_alive confirms the thread is gone, instead of keeping them as ThreadKind::kHost.
