@@ -1233,6 +1233,7 @@ ThreadHost* thread_prepare() {
   static std::atomic<uint32_t> threads{0};
   const auto& topo = cpu_topo::info();
   th->cpu_register = cpu_topo::cpu_register(topo, cpu_topo::thread_cpu(topo, threads.fetch_add(1)));
+  th->unstarted = 0;
   g_tls_th = th;
   live_add(th);
   stack_t ss{};
@@ -2483,6 +2484,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->stopped_uc = nullptr;
     th->call_state = th->in_call ? 1 : 0;
     th->location_wait = nullptr;
+    th->unstarted = 0;
   }
 }
 
@@ -2518,6 +2520,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->thread_port_key = 0;
     th->pthread_made = 0;  // the new image's main thread
     th->location_wait = nullptr;
+    th->unstarted = 0;
   }
 }
 

@@ -146,6 +146,28 @@ int exception_ports_swap(ExcTarget target, uint64_t tid, int32_t pid, uint32_t m
   *out = exc_reply;
   return 0;
 }
+static int tv_get_calls = 0, tv_set_calls = 0;
+static uint32_t tv_last_thread = 0, tv_last_voucher = 0, tv_last_disp = 0;
+static bool tv_last_allow = false;
+static uint32_t tv_reply_voucher = 0;
+static int tv_rc = 0;
+int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name) {
+  ++tv_get_calls;
+  tv_last_thread = thread_name;
+  if (tv_rc) return tv_rc;
+  *out_voucher_name = tv_reply_voucher;
+  return 0;
+}
+int thread_set_voucher(uint32_t thread_name, uint32_t voucher_name, uint32_t disposition,
+                       bool allow_target) {
+  ++tv_set_calls;
+  tv_last_thread = thread_name;
+  tv_last_voucher = voucher_name;
+  tv_last_disp = disposition;
+  tv_last_allow = allow_target;
+  if (tv_rc) return tv_rc;
+  return allow_target ? 0 : 4;
+}
 int port_deallocate(uint32_t) { return 0; }
 static int port_destroy_calls = 0;
 static int port_destroy_task = -1;
@@ -759,6 +781,145 @@ int main() {
   memcpy(psbi, psusp.words, sizeof psbi);
   check(psusp.ret == kKernSuccess && psbi[6] == 2 && psbi[8] == 1, "peer suspended state=STOPPED susp=1");
   __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
+
+  // 4.5. Thread voucher MIG RPCs (3625 get, 3626 set, 3627 swap).
+  {
+    ipc::owned_self = kSelfPort;
+    auto call_get_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t which, uint32_t req_size,
+                                bool complex, uint32_t* out_id, int32_t* out_ret,
+                                uint32_t* out_voucher, uint8_t* out_disp, uint32_t* out_rsize) {
+      uint8_t body[24] = {0, 0, 0, 0, 1, 0, 0, 0};
+      memcpy(body + 8, &which, 4);
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3625;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      *out_rsize = rsize;
+      uint32_t bits = 0;
+      memcpy(&bits, reply, 4);
+      memcpy(out_id, reply + 20, 4);
+      if (bits & 0x80000000u) {
+        *out_ret = 0;
+        memcpy(out_voucher, reply + 28, 4);
+        *out_disp = reply[38];
+      } else {
+        memcpy(out_ret, reply + 32, 4);
+        *out_voucher = 0;
+        *out_disp = 0;
+      }
+    };
+    auto call_set_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t voucher, uint8_t disp,
+                                uint32_t dcnt, uint32_t req_size, bool complex, int32_t* out_ret) {
+      uint8_t body[32] = {};
+      memcpy(body, &dcnt, 4);
+      memcpy(body + 4, &voucher, 4);
+      body[14] = disp;
+      body[15] = 0;  // MACH_MSG_PORT_DESCRIPTOR
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3626;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_ret, reply + 32, 4);
+    };
+    auto call_swap_voucher = [&](uint32_t port, mig::Kobj kind, uint32_t dcnt, uint32_t req_size,
+                                 bool complex, int32_t* out_ret) {
+      uint8_t body[40] = {};
+      memcpy(body, &dcnt, 4);
+      body[14] = 19;
+      body[26] = 19;
+      mig::Request rq{};
+      rq.bits = complex ? 0x80000000u : 0u;
+      rq.size = req_size;
+      rq.remote = port;
+      rq.local = 0x2003;
+      rq.id = 3627;
+      rq.body = body;
+      mig::parse(rq);
+      trap::Ctx ctx{};
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_ret, reply + 32, 4);
+    };
+
+    uint32_t rid = 0, got_v = 0, rsize = 0;
+    uint8_t got_disp = 0;
+    int32_t ret = -1;
+    ipc::tv_rc = 0;
+    ipc::tv_reply_voucher = 0x7703;
+    ipc::tv_get_calls = 0;
+    call_get_voucher(kSelfPort, mig::Kobj::kThread, 0, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(rid == 3725 && ret == 0 && rsize == 40 && got_v == 0x7703 && got_disp == 17 &&
+              ipc::tv_get_calls == 1 && ipc::tv_last_thread == kSelfPort,
+          "MIG thread_get_mach_voucher returns complex MOVE_SEND voucher descriptor");
+
+    ipc::tv_reply_voucher = 0;
+    call_get_voucher(PeerState::kPort, mig::Kobj::kThread, 1, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(rid == 3725 && ret == 0 && rsize == 40 && got_v == 0 && got_disp == 17 &&
+              ipc::tv_last_thread == PeerState::kPort,
+          "MIG thread_get_mach_voucher returns null voucher descriptor when none adopted");
+
+    call_get_voucher(kSelfPort, mig::Kobj::kTask, 0, 36, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(ret == kKernInvalidArgument, "MIG thread_get_mach_voucher rejects non-kThread");
+    call_get_voucher(kSelfPort, mig::Kobj::kThread, 0, 32, false, &rid, &ret, &got_v, &got_disp, &rsize);
+    check(ret == -304, "MIG thread_get_mach_voucher rejects short request with MIG_BAD_ARGUMENTS");
+
+    // thread_set_mach_voucher: allowed on self (COPY_SEND & MOVE_SEND), rejected on running peer,
+    // allowed on unstarted peer (PTHREAD_START_SUSPENDED).
+    ipc::tv_set_calls = 0;
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == 0 && ipc::tv_set_calls == 1 && ipc::tv_last_thread == kSelfPort &&
+              ipc::tv_last_voucher == 0x8803 && ipc::tv_last_disp == 19 && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher allows self thread with COPY_SEND");
+
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8807, 17, 1, 40, true, &ret);
+    check(ret == 0 && ipc::tv_last_voucher == 0x8807 && ipc::tv_last_disp == 17 && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher passes MOVE_SEND disposition");
+
+    call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == kKernInvalidArgument && ipc::tv_last_thread == PeerState::kPort && !ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher rejects running peer thread");
+
+    __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+    call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+    __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+    check(ret == 0 && ipc::tv_last_thread == PeerState::kPort && ipc::tv_last_allow,
+          "MIG thread_set_mach_voucher allows unstarted (suspended) peer thread");
+
+    call_set_voucher(kSelfPort, mig::Kobj::kTask, 0x8803, 19, 1, 40, true, &ret);
+    check(ret == kKernInvalidArgument, "MIG thread_set_mach_voucher rejects non-kThread");
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, false, &ret);
+    check(ret == -304, "MIG thread_set_mach_voucher rejects non-complex with MIG_BAD_ARGUMENTS");
+    call_set_voucher(kSelfPort, mig::Kobj::kThread, 0x8803, 19, 1, 48, true, &ret);
+    check(ret == -304, "MIG thread_set_mach_voucher rejects bad size with MIG_BAD_ARGUMENTS");
+
+    call_swap_voucher(kSelfPort, mig::Kobj::kThread, 2, 52, true, &ret);
+    check(ret == 46 /*KERN_NOT_SUPPORTED*/, "MIG thread_swap_mach_voucher returns KERN_NOT_SUPPORTED");
+    call_swap_voucher(kSelfPort, mig::Kobj::kTask, 2, 52, true, &ret);
+    check(ret == kKernInvalidArgument, "MIG thread_swap_mach_voucher rejects non-kThread");
+    call_swap_voucher(kSelfPort, mig::Kobj::kThread, 1, 40, true, &ret);
+    check(ret == -304, "MIG thread_swap_mach_voucher rejects wrong descriptor count");
+    ipc::owned_self = 0;
+  }
 
   // 4a. task_threads (MIG 3402): an OOL array of send rights, one per live thread of this task.
   {

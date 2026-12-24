@@ -92,6 +92,8 @@ struct ThreadHost {
   // What the shared cache's reads of TPIDR_EL0 get: the thread's CPU and cluster
   // (cpu_topo.h cpu_register, loader.cpp patch_shared_cache_fast_svc).
   uint64_t cpu_register;
+  // Held at PTHREAD_START_SUSPENDED before entering guest code (allows thread_set_mach_voucher).
+  int32_t unstarted;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
