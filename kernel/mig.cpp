@@ -2093,26 +2093,31 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      const uint64_t target_key = ipc::kobject_key(rq.remote, Kobj::kThread);
-      bool allow_target = false;
-      if (target_key) {
-        ThreadHost* cur = c.th ? c.th : self_thread();
-        uint64_t cur_key = cur ? __atomic_load_n(&cur->thread_port_key, __ATOMIC_ACQUIRE) : 0;
-        if (!cur_key && cur && cur->thread_port)
-          cur_key = ipc::kobject_key(cur->thread_port, Kobj::kThread);
-        if (cur_key && cur_key == target_key) {
-          allow_target = true;
-        } else {
-          thread_with_port(
-              rq.remote,
-              [](ThreadHost* th, void* ctx) {
-                if (__atomic_load_n(&th->unstarted, __ATOMIC_ACQUIRE) != 0)
-                  *static_cast<bool*>(ctx) = true;
-              },
-              &allow_target);
-        }
-      }
-      n = r.simple(ipc::thread_set_voucher(rq.remote, rq.ports[0], rq.port_disps[0], allow_target));
+      struct SetCtx {
+        ThreadHost* caller;
+        uint32_t voucher;
+        uint8_t disp;
+        int kr;
+        bool ran;
+      } sctx{c.th ? c.th : self_thread(), rq.ports[0], rq.port_disps[0], KERN_INVALID_ARGUMENT, false};
+      thread_with_port_key(
+          rq.remote,
+          [](ThreadHost* th, uint64_t key, void* ctx) {
+            auto* s = static_cast<SetCtx*>(ctx);
+            if (th == s->caller) {
+              s->kr = ipc::thread_set_voucher(key, s->voucher, s->disp, true);
+              s->ran = true;
+              return;
+            }
+            while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
+            const bool eligible = __atomic_load_n(&th->unstarted, __ATOMIC_ACQUIRE) != 0;
+            s->kr = ipc::thread_set_voucher(key, s->voucher, s->disp, eligible);
+            __atomic_store_n(&th->startup_lock, 0, __ATOMIC_RELEASE);
+            s->ran = true;
+          },
+          &sctx);
+      if (!sctx.ran) sctx.kr = ipc::thread_set_voucher(0, rq.ports[0], rq.port_disps[0], false);
+      n = r.simple(sctx.kr);
       return 0;
     }
     case gen::MIG_thread_swap_mach_voucher: {

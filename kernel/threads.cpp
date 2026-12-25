@@ -220,7 +220,7 @@ void* host_thread_main(void* arg) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
-  if (hold) __atomic_store_n(&th->unstarted, 0, __ATOMIC_RELEASE);
+  if (hold) thread_mark_started(th);
   wait_task_hold();
   end_if_terminating();
   idroid_enter_guest_regs(&s.regs.x[0]);
@@ -859,11 +859,17 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
-  // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
-  // released, as XNU does here.
+  // Destroy the dying thread's actual kThread port by its stable key so its adopted
+  // voucher and port are released even if the guest dropped its original send-right name,
+  // while releasing the libpthread-supplied name a[2] separately as XNU does.
+  uint64_t own_key = c.th ? __atomic_load_n(&c.th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+  if (!own_key && c.th && c.th->thread_port)
+    own_key = ipc::kobject_key(c.th->thread_port, mig::Kobj::kThread);
+  if (own_key) ipc::kobject_destroy_key(own_key);
   if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
+    const uint32_t kthport = static_cast<uint32_t>(a[2]);
+    if (!own_key) ipc::kobject_destroy(kthport);
+    ipc::port_deallocate(kthport);
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into

@@ -3008,10 +3008,10 @@ int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name) {
   return 0;
 }
 
-int thread_set_voucher(uint32_t thread_name, uint32_t voucher_name, uint32_t disposition,
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
                        bool allow_target) {
   // XNU MIG ipc_voucher_t: copyin the port descriptor first (COPY_SEND/MOVE_SEND/MAKE_SEND),
-  // convert non-voucher / null / dead ports to IV_NULL, then bind only on self or unstarted threads.
+  // convert non-voucher / null / dead ports to IV_NULL, then bind only to the validated thread key.
   if (disposition != 17 && disposition != 19 && disposition != 20) return 17;  // KERN_INVALID_RIGHT
   IpcHold h;
   uint32_t vid = 0, vgen = 0;
@@ -3024,13 +3024,13 @@ int thread_set_voucher(uint32_t thread_name, uint32_t voucher_name, uint32_t dis
     if (vid && vid != kDead) release_right(vid, vgen, vr);
     vid = 0;
   }
-  Entry* te = entry(thread_name);
-  if (!allow_target || !te || te->dead_urefs || te->port == kDead || !port_alive(te->port, te->port_gen) ||
-      g->ports[te->port].kind != Kind::kKobj || g->ports[te->port].kobj != mig::Kobj::kThread) {
+  const uint32_t tid = (allow_target && thread_key) ? port_for_key(thread_key) : 0;
+  if (!tid || g->ports[tid].kind != Kind::kKobj || g->ports[tid].kobj != mig::Kobj::kThread ||
+      g->ports[tid].owner_task != g_task) {
     if (vid) drop_send(vid);
     return 4;  // KERN_INVALID_ARGUMENT
   }
-  Port& tp = g->ports[te->port];
+  Port& tp = g->ports[tid];
   const uint64_t old_vk = tp.thread_voucher;
   tp.thread_voucher = vid ? port_key(vid) : 0;
   if (old_vk) drop_send(port_for_key(old_vk));

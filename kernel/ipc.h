@@ -85,7 +85,7 @@ int exception_ports_swap(ExcTarget target, uint64_t target_id, int32_t expected_
 int thread_set_voucher_by_key(uint64_t thread_key, uint32_t voucher_name);
 bool thread_voucher_persona_by_key(uint64_t thread_key, uint32_t* out_persona);
 int thread_get_voucher(uint32_t thread_name, uint32_t* out_voucher_name);
-int thread_set_voucher(uint32_t thread_name, uint32_t voucher_name, uint32_t disposition,
+int thread_set_voucher(uint64_t thread_key, uint32_t voucher_name, uint32_t disposition,
                        bool allow_target);
 
 uint32_t semaphore_create(int32_t value);
