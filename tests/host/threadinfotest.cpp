@@ -918,15 +918,36 @@ int main() {
     check(ret == 0 && ipc::tv_last_key == peer_key && ipc::tv_last_allow,
           "MIG thread_set_mach_voucher allows unstarted peer via validated stable key");
 
-    // Serialize peer thread_set_mach_voucher with thread_mark_started: a resumed thread
-    // cannot leave startup hold while a peer voucher commit is in progress, and racing
-    // resume + self-adoption with peer thread_set_mach_voucher never lets the peer
-    // overwrite the running thread's self-adopted voucher.
+    // Serialize peer thread_set_mach_voucher with thread_mark_started and thread_resume_port:
+    // a resumed thread cannot leave startup hold while a peer voucher commit is in progress,
+    // final thread_resume_port closes peer eligibility before returning, and racing resume +
+    // self-adoption with peer thread_set_mach_voucher never lets the peer overwrite it.
     {
+      // Multi-count resume: decrementing 2 -> 1 keeps unstarted set; final 1 -> 0 clears
+      // unstarted before thread_resume_port returns, so an immediate peer setter fails.
+      __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&pth->suspend_count, 2, __ATOMIC_SEQ_CST);
+      const int r1 = thread_resume_port(PeerState::kPort);
+      call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+      const bool still_allowed =
+          r1 == 0 && __atomic_load_n(&pth->suspend_count, __ATOMIC_ACQUIRE) == 1 &&
+          __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 1 && ret == 0;
+      const int r2 = thread_resume_port(PeerState::kPort);
+      call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+      const bool closed_on_final_resume =
+          r2 == 0 && __atomic_load_n(&pth->suspend_count, __ATOMIC_ACQUIRE) == 0 &&
+          __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 0 &&
+          ret == kKernInvalidArgument && !ipc::tv_last_allow;
+      __atomic_store_n(&pth->suspend_count, 0, __ATOMIC_SEQ_CST);
+      __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+      check(still_allowed && closed_on_final_resume,
+            "final thread_resume_port closes peer voucher eligibility before returning");
+
       struct HoldProbe {
         ThreadHost* target = nullptr;
         std::atomic<bool> go{false};
         std::atomic<bool> started_done{false};
+        bool hook_ran = false;
         bool blocked_during_commit = false;
       };
       static HoldProbe* g_probe = nullptr;
@@ -935,7 +956,7 @@ int main() {
       g_probe = &probe;
       __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
       pthread_t starter{};
-      pthread_create(
+      const int starter_rc = pthread_create(
           &starter, nullptr,
           [](void* arg) -> void* {
             auto* pr = static_cast<HoldProbe*>(arg);
@@ -947,15 +968,24 @@ int main() {
           &probe);
       ipc::tv_set_hook = [](uint64_t, uint32_t, bool allow) {
         if (!allow || !g_probe) return;
+        g_probe->hook_ran = true;
         g_probe->go.store(true, std::memory_order_release);
         usleep(20000);
         g_probe->blocked_during_commit = !g_probe->started_done.load(std::memory_order_acquire);
       };
-      call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
-      ipc::tv_set_hook = nullptr;
-      pthread_join(starter, nullptr);
+      if (starter_rc == 0) {
+        call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x8803, 19, 1, 40, true, &ret);
+        ipc::tv_set_hook = nullptr;
+        // Unconditionally release starter even if peer authorization regressed and skipped the hook.
+        probe.go.store(true, std::memory_order_release);
+        pthread_join(starter, nullptr);
+      } else {
+        ipc::tv_set_hook = nullptr;
+      }
       g_probe = nullptr;
-      check(ret == 0 && probe.blocked_during_commit && probe.started_done.load() &&
+      __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);
+      check(starter_rc == 0 && ret == 0 && probe.hook_ran && probe.blocked_during_commit &&
+                probe.started_done.load() &&
                 __atomic_load_n(&pth->unstarted, __ATOMIC_ACQUIRE) == 0,
             "MIG thread_set_mach_voucher serializes peer commit against thread_mark_started");
 
@@ -971,7 +1001,7 @@ int main() {
       race.target = pth;
       g_race = &race;
       pthread_t racer{};
-      pthread_create(
+      const int racer_rc = pthread_create(
           &racer, nullptr,
           [](void* arg) -> void* {
             auto* rs = static_cast<RaceState*>(arg);
@@ -996,22 +1026,29 @@ int main() {
         sched_yield();
         g_race->voucher.store(voucher, std::memory_order_release);
       };
-      bool race_ok = true;
-      for (int r = 1; r <= 200; ++r) {
+      bool race_ok = racer_rc == 0;
+      for (int r = 1; r <= 200 && race_ok; ++r) {
         race.voucher.store(0, std::memory_order_relaxed);
         __atomic_store_n(&pth->unstarted, 1, __ATOMIC_SEQ_CST);
         race.round.store(r, std::memory_order_release);
         if (r & 1) sched_yield();
         call_set_voucher(PeerState::kPort, mig::Kobj::kThread, 0x1111, 19, 1, 40, true, &ret);
-        while (race.done.load(std::memory_order_acquire) != r) sched_yield();
-        if ((ret != 0 && ret != kKernInvalidArgument) ||
+        bool progressed = false;
+        for (int wait_i = 0; wait_i < 20000; ++wait_i) {
+          if (race.done.load(std::memory_order_acquire) == r) {
+            progressed = true;
+            break;
+          }
+          if (wait_i < 1000) sched_yield();
+          else usleep(100);
+        }
+        if (!progressed || (ret != 0 && ret != kKernInvalidArgument) ||
             race.voucher.load(std::memory_order_acquire) != 0x2222) {
           race_ok = false;
-          break;
         }
       }
       race.stop.store(true, std::memory_order_release);
-      pthread_join(racer, nullptr);
+      if (racer_rc == 0) pthread_join(racer, nullptr);
       ipc::tv_set_hook = nullptr;
       g_race = nullptr;
       __atomic_store_n(&pth->unstarted, 0, __ATOMIC_SEQ_CST);

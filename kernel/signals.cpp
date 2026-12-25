@@ -811,14 +811,25 @@ bool stop_exec_siblings() {
 }
 
 int thread_resume_port(uint32_t port) {
+  RetiredHold h;
   ThreadHost* th = live_find(port);
   if (!th) return 4;
   for (int32_t c = load(&th->suspend_count);;) {
     if (c <= 0) return 5;  // KERN_FAILURE: not suspended
-    if (__atomic_compare_exchange_n(&th->suspend_count, &c, c - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
-      if (c == 1) futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    if (c == 1) {
+      // Serialize the final startup resume with peer thread_set_mach_voucher so
+      // peer voucher eligibility closes before thread_resume returns to its caller.
+      while (__atomic_exchange_n(&th->startup_lock, 1, __ATOMIC_ACQUIRE) != 0) sched_yield();
+      const bool resumed = __atomic_compare_exchange_n(&th->suspend_count, &c, 0, false,
+                                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      if (resumed) __atomic_store_n(&th->unstarted, 0, __ATOMIC_RELEASE);
+      __atomic_store_n(&th->startup_lock, 0, __ATOMIC_RELEASE);
+      if (!resumed) continue;
+      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
       return 0;
     }
+    if (__atomic_compare_exchange_n(&th->suspend_count, &c, c - 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return 0;
   }
 }
 

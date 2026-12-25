@@ -12,7 +12,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
-#include <pthread.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -348,14 +347,13 @@ int main(int argc, char** argv) {
   if (tv_clr) mach_port_deallocate(mach_task_self(), tv_clr);
   mach_port_deallocate(mach_task_self(), self_thr);
 
-  // Workqueue return clears any thread voucher adopted directly in the kernel.
-  int wq_cleared = 0;
+  // Workqueue worker can adopt and read back a thread voucher directly in the kernel
+  // (deterministic WQOPS_THREAD_RETURN clearing across reuse is covered in workqtest.cpp).
+  int wq_ok = 0;
   if (thr_set_v && thr_get_v) {
-    voucher_t prev_v = voucher_adopt(NULL);
     dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block int adopted_ok = 0;
-    __block uint64_t adopted_tid = 0;
     dispatch_async(q, ^{
       mach_port_t wt = mach_thread_self();
       kern_return_t kr_s = thr_set_v(wt, kv);
@@ -368,49 +366,18 @@ int main(int argc, char** argv) {
                                            (mach_voucher_attr_content_t)&vp, &vsz)
                : KERN_FAILURE;
       if (vchk) mach_port_deallocate(mach_task_self(), vchk);
-      uint64_t tid = 0;
-      int r_tid = pthread_threadid_np(NULL, &tid);
-      adopted_tid = tid;
+      kern_return_t kr_clr = thr_set_v(wt, MACH_VOUCHER_NULL);
+      mach_voucher_t vclr = MACH_VOUCHER_NULL;
+      kern_return_t kr_g2 = thr_get_v(wt, 0, &vclr);
+      if (vclr) mach_port_deallocate(mach_task_self(), vclr);
       adopted_ok = kr_s == KERN_SUCCESS && kr_g == KERN_SUCCESS && vchk != MACH_VOUCHER_NULL &&
-                   kr_c == KERN_SUCCESS && vp == kOther && r_tid == 0 && tid != 0;
+                   kr_c == KERN_SUCCESS && vp == kOther && kr_clr == KERN_SUCCESS &&
+                   kr_g2 == KERN_SUCCESS && vclr == MACH_VOUCHER_NULL;
       mach_port_deallocate(mach_task_self(), wt);
       dispatch_semaphore_signal(sem);
     });
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    usleep(20000);
-    __block int get_ok = 1;
-    __block int leaked = 0;
-    __block int reused = 0;
-    for (int i = 0; i < 16 && !reused; ++i) {
-      dispatch_async(q, ^{
-        mach_port_t wt = mach_thread_self();
-        mach_voucher_t wv = MACH_VOUCHER_NULL;
-        kern_return_t kr_g = thr_get_v(wt, 0, &wv);
-        uint64_t tid = 0;
-        int r_tid = pthread_threadid_np(NULL, &tid);
-        if (kr_g != KERN_SUCCESS || r_tid != 0 || tid == 0) get_ok = 0;
-        if (tid == adopted_tid && adopted_tid != 0) {
-          reused = 1;
-          if (wv != MACH_VOUCHER_NULL) leaked = 1;
-        }
-        if (wv != MACH_VOUCHER_NULL) {
-          uint32_t wp = 0;
-          mach_voucher_attr_content_size_t wsz = sizeof wp;
-          if (mach_voucher_attr_command(wv, MACH_VOUCHER_ATTR_KEY_BANK, 3, NULL, 0,
-                                        (mach_voucher_attr_content_t)&wp, &wsz) == KERN_SUCCESS &&
-              wp == kOther) {
-            leaked = 1;
-          }
-          mach_port_deallocate(mach_task_self(), wv);
-        }
-        mach_port_deallocate(mach_task_self(), wt);
-        dispatch_semaphore_signal(sem);
-      });
-      dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-      if (!reused) usleep(5000);
-    }
-    voucher_adopt(prev_v);
-    wq_cleared = adopted_ok && get_ok && reused && !leaked;
+    wq_ok = adopted_ok;
   }
 
   int adopt_kernel_ok =
@@ -425,7 +392,7 @@ int main(int argc, char** argv) {
       kr_tset == KERN_SUCCESS && r_kset == 0 && kset == kOther &&
       kr_tswap == KERN_NOT_SUPPORTED &&
       kr_tclr == KERN_SUCCESS && kr_tget_clr == KERN_SUCCESS && tv_clr == MACH_VOUCHER_NULL &&
-      wq_cleared;
+      wq_ok;
   printf("current persona: %u, with the voucher adopted %u, afterwards %u (kernel=%d)\n",
          mine, during, after, adopt_kernel_ok);
   bad += during != kOther || after != mine || !adopt_kernel_ok;
